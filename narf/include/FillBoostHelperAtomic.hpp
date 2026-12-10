@@ -85,9 +85,11 @@ namespace narf {
          if constexpr (!HISTFILL::storage_type::has_threading_support) {
             if (ROOT::IsImplicitMTEnabled()) {
                const unsigned int nslots = std::max(1U, ROOT::GetThreadPoolSize());
-               fSlotObjects.reserve(nslots);
-               for (unsigned int i = 0; i < nslots; ++i) {
-                  fSlotObjects.push_back(*fFillObject);
+               if (fSlotObjects.size() < nslots) {
+                  fSlotObjects.reserve(nslots);
+                  for (std::size_t i = fSlotObjects.size(); i < nslots; ++i) {
+                     fSlotObjects.push_back(*fFillObject);
+                  }
                }
             }
          }
@@ -219,7 +221,9 @@ namespace narf {
          InitSlots();
       }
 
-      void Initialize() {}
+      void Initialize() {
+         InitSlots();
+      }
 
       void InitTask(TTreeReader *, unsigned int slot) {}
 

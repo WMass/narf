@@ -332,8 +332,11 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
         convert_to_hist
         and isinstance(storage, (bh.storage.Double, bh.storage.Weight))
         and all(
-            (isinstance(ax, bh.axis.Regular) and ax.transform is None)
-            or isinstance(ax, (bh.axis.Variable, bh.axis.Integer, bh.axis.IntCategory, bh.axis.Boolean))
+            not ax.traits.growth
+            and (
+                (isinstance(ax, bh.axis.Regular) and ax.transform is None)
+                or isinstance(ax, (bh.axis.Variable, bh.axis.Integer, bh.axis.IntCategory, bh.axis.Boolean))
+            )
             for ax in axes
         )
         and tensor_col_ok

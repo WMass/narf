@@ -846,7 +846,21 @@ public:
     }
   }
 
-  void Initialize() {}
+  void Initialize() {
+    if (ROOT::IsImplicitMTEnabled() && !fState->use_atomic) {
+      const unsigned int nslots = std::max(1U, ROOT::GetThreadPoolSize());
+      if (!fState->per_slot) {
+        fState->per_slot = true;
+      }
+      if (fState->slot_buffers.size() < nslots) {
+        const size_t old_n = fState->slot_buffers.size();
+        fState->slot_buffers.resize(nslots);
+        for (size_t s = old_n; s < nslots; ++s) {
+          fState->slot_buffers[s].assign(fState->slot_elems, 0.0);
+        }
+      }
+    }
+  }
   void InitTask(TTreeReader *, unsigned int) {}
 
   template <typename... ValTypes,
@@ -855,6 +869,11 @@ public:
                     ROOT::Internal::RDF::IsDataContainer<ValTypes>...>::value,
                 int>::type = 0>
   void Exec(unsigned int slot, const ValTypes &...xs) {
+    constexpr std::size_t n_tensors =
+        (std::size_t(0) + ... +
+         (tensor_traits<std::decay_t<ValTypes>>::is_tensor ? 1 : 0));
+    static_assert(n_tensors <= 1,
+                  "FillFlatHelper supports at most one tensor weight column");
     const auto tup = std::forward_as_tuple(xs...);
     fill_tuple_scalar(slot, tup, std::index_sequence_for<ValTypes...>{});
   }
@@ -865,6 +884,11 @@ public:
                     ROOT::Internal::RDF::IsDataContainer<Xs>...>::value,
                 int>::type = 0>
   void Exec(unsigned int slot, const Xs &...xs) {
+    constexpr std::size_t n_tensors =
+        (std::size_t(0) + ... +
+         (tensor_traits<std::decay_t<Xs>>::is_tensor ? 1 : 0));
+    static_assert(n_tensors <= 1,
+                  "FillFlatHelper supports at most one tensor weight column");
     constexpr std::array<bool, sizeof...(Xs)> isContainer{
         ROOT::Internal::RDF::IsDataContainer<Xs>::value...};
     constexpr std::size_t colidx = ROOT::Internal::RDF::FindIdxTrue(isContainer);
