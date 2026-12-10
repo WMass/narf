@@ -36,7 +36,7 @@ struct atomic_adaptor_base : std::atomic<T> {
     T expected = this->load(std::memory_order_relaxed);
     T desired = expected;
     modifier(desired, std::forward<Us>(xs)...);
-    while (!this->compare_exchange_weak(expected, desired, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+    while (!this->compare_exchange_weak(expected, desired, std::memory_order_relaxed, std::memory_order_relaxed)) {
       desired = expected;
       modifier(desired, std::forward<Us>(xs)...);
     }
@@ -148,8 +148,7 @@ struct atomic_adaptor<T, std::enable_if_t<std::is_floating_point<T>::value>> : a
     return *this;
   }
 
-  // already provided by std::atomic<T> in C++20
-#if __cplusplus < 202002L
+  // always use relaxed CAS rather than C++20 std::atomic<T>::operator+= (which uses memory_order_seq_cst)
   atomic_adaptor& operator+=(T x) noexcept {
     auto modifier = [](T &t, T u) {
       t += u;
@@ -157,7 +156,6 @@ struct atomic_adaptor<T, std::enable_if_t<std::is_floating_point<T>::value>> : a
     this->modify(modifier, x);
     return *this;
   }
-#endif
 
   atomic_adaptor& operator*=(T x) noexcept {
     auto modifier = [](T &t, T u) {
