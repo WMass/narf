@@ -15,6 +15,7 @@ import narf.rdfutils
 
 narf.clingutils.Declare('#include "histutils.hpp"')
 narf.clingutils.Declare('#include "FillBoostHelperAtomic.hpp"')
+narf.clingutils.Declare('#include "FillFlatHelper.hpp"')
 
 narf.clingutils.Declare('#include <eigen3/Eigen/Dense>')
 narf.clingutils.Declare('#include <eigen3/unsupported/Eigen/CXX11/Tensor>')
@@ -176,7 +177,11 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
     # using PyROOT with compatible axes and storage types, adopting the underlying storage
     # of the python hist histogram
 
-    if force_atomic is None:
+    # Use per-slot non-atomic storage for small histograms to eliminate
+    # cross-core atomic CAS contention while capping per-histogram memory.
+    # Deferred until python_axes is built below when force_atomic is None.
+    auto_select_atomic = (force_atomic is None)
+    if auto_select_atomic:
         force_atomic = ROOT.ROOT.IsImplicitMTEnabled()
 
     # Sparse storage path: build a narf::sparse_histogram backed by a
@@ -296,6 +301,132 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
             else:
                 raise TypeError("Invalid type provided for tensor axis")
 
+    if auto_select_atomic and force_atomic:
+        nslots = max(1, int(ROOT.ROOT.GetThreadPoolSize()))
+        nbins_total = 1
+        for ax in python_axes:
+            nbins_total *= int(ax.extent)
+        if isinstance(storage, bh.storage.Weight):
+            acc_bytes = 16
+        elif isinstance(storage, (bh.storage.Mean, bh.storage.WeightedMean)):
+            acc_bytes = 24
+        else:
+            acc_bytes = 8
+        # Per-slot non-atomic copies only when each slot fits in L2 cache (<= 256 KiB)
+        # and total slot memory <= 16 MiB. Larger histograms have many spatial bins (low
+        # contention) and are faster + smaller with a single relaxed-atomic buffer.
+        per_slot_bytes = nbins_total * acc_bytes
+        if per_slot_bytes <= 256 * 1024 and per_slot_bytes * nslots <= 16 * 1024 * 1024:
+            force_atomic = False
+
+    # Fast non-templated FillFlatHelper path: avoids Cling template explosion
+    # over (axis types x tensor shapes) AND writes directly into the python
+    # hist.Hist buffer (halving histogram memory for large atomic histograms).
+    tensor_col_ok = True
+    if tensor_weight:
+        tensor_col_ok = any(
+            ("<double," in ct or "<float," in ct) for ct in coltypes[nargs:]
+        )
+
+    can_use_flat = (
+        convert_to_hist
+        and isinstance(storage, (bh.storage.Double, bh.storage.Weight))
+        and all(
+            (isinstance(ax, bh.axis.Regular) and ax.transform is None)
+            or isinstance(ax, (bh.axis.Variable, bh.axis.Integer, bh.axis.IntCategory, bh.axis.Boolean))
+            for ax in axes
+        )
+        and tensor_col_ok
+    )
+
+    if can_use_flat:
+        _hist = hist.Hist(*python_axes, storage = storage, name = name, metadata = metadata)
+        view = _hist.view(flow = True)
+        is_weight = isinstance(storage, bh.storage.Weight)
+        elem_size = view.dtype.itemsize
+        strides_acc = [int(s) // elem_size for s in view.strides]
+
+        flat_axes = ROOT.std.vector[ROOT.narf.FlatAxis]()
+        flat_axes.reserve(len(axes))
+        for iax, ax in enumerate(axes):
+            if ax.traits.growth:
+                raise ValueError("growable axes are not supported")
+            uf = bool(ax.traits.underflow)
+            of = bool(ax.traits.overflow)
+            circ = bool(ax.traits.circular)
+            st = strides_acc[iax]
+            if isinstance(ax, bh.axis.Regular):
+                flat_axes.push_back(ROOT.narf.make_flat_regular(int(ax.size), float(ax.edges[0]), float(ax.edges[-1]), uf, of, circ, st))
+            elif isinstance(ax, bh.axis.Variable):
+                flat_axes.push_back(ROOT.narf.make_flat_variable(ax.edges, uf, of, circ, st))
+            elif isinstance(ax, bh.axis.Integer):
+                ilow = int(ax.bin(0))
+                ihigh = int(ax.bin(ax.size - 1)) + 1
+                flat_axes.push_back(ROOT.narf.make_flat_integer(ilow, ihigh, uf, of, circ, st))
+            elif isinstance(ax, bh.axis.IntCategory):
+                cats = [int(ax.bin(ic)) for ic in range(ax.size)]
+                flat_axes.push_back(ROOT.narf.make_flat_int_category(cats, of, st))
+            elif isinstance(ax, bh.axis.Boolean):
+                flat_axes.push_back(ROOT.narf.make_flat_boolean(st))
+
+        tensor_elem_offsets = ROOT.std.vector["std::ptrdiff_t"]()
+        if tensor_weight:
+            tsize = 1
+            for s in tensor_shape:
+                tsize *= int(s)
+            tensor_elem_offsets.reserve(tsize)
+            nfill = len(axes)
+            t_flow_offs = [1 if python_axes[nfill + d].traits.underflow else 0 for d in range(len(tensor_shape))]
+            t_strides = [strides_acc[nfill + d] for d in range(len(tensor_shape))]
+            # Precompute Eigen column-major -> numpy row-major element offsets
+            for k in range(tsize):
+                rem = k
+                off = 0
+                for d, dim in enumerate(tensor_shape):
+                    idx_d = rem % int(dim)
+                    rem //= int(dim)
+                    off += (idx_d + t_flow_offs[d]) * t_strides[d]
+                tensor_elem_offsets.push_back(off)
+
+        addr = view.__array_interface__["data"][0]
+        target_ptr = cppyy.ll.reinterpret_cast["void*"](addr)
+        is_mt = ROOT.ROOT.IsImplicitMTEnabled()
+        use_atomic_flat = bool(force_atomic)
+        per_slot_flat = bool(is_mt and not force_atomic)
+
+        helper = ROOT.narf.FillFlatHelper(
+            target_ptr,
+            is_weight,
+            use_atomic_flat,
+            per_slot_flat,
+            flat_axes,
+            tensor_elem_offsets,
+        )
+        targs = tuple([type(df), type(helper)] + coltypes)
+        res = ROOT.narf.book_helper[targs](df, ROOT.std.move(helper), cols)
+
+        res._hist = _hist
+        res._GetPtr = res.GetPtr
+
+        def get_hist():
+            res._GetPtr()
+            return res._hist
+
+        def hist_getitem(*args, **kwargs):
+            res._GetPtr()
+            return res._hist.__getitem__(*args, **kwargs)
+
+        ret_null = lambda : None
+        res.__deref__ = get_hist
+        res.__follow__ = get_hist
+        res.begin = ret_null
+        res.end = ret_null
+        res.GetPtr = get_hist
+        res.GetValue = get_hist
+        res.__getitem__ = hist_getitem
+        return res
+
+    if tensor_weight:
         # weight is a tensor type, using tensor-storage directly
         dimensions = ROOT.Eigen.Sizes[*tensor_shape]
 

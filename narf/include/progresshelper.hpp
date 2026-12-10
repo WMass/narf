@@ -1,4 +1,5 @@
 #include "ROOT/RDFHelpers.hxx"
+#include <unordered_map>
 
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -32,7 +33,8 @@ private:
    std::size_t fIncrement;
 
    mutable std::mutex fSampleNameToEventEntriesMutex;
-   std::map<std::string, ULong64_t> fSampleNameToEventEntries; // Filename, events in the file
+   std::unordered_map<std::string, ULong64_t> fSampleNameToEventEntries; // Filename, events in the file
+   std::atomic<std::size_t> fTotalSampleEvents{0};
 
    std::array<double, 20> fEventsPerSecondStatistics;
    std::size_t fEventsPerSecondStatisticsIndex{0};
@@ -88,8 +90,12 @@ public:
    void registerNewSample(unsigned int /*slot*/, const ROOT::RDF::RSampleInfo &id)
    {
       std::lock_guard<std::mutex> lock(fSampleNameToEventEntriesMutex);
-      fSampleNameToEventEntries[id.AsString()] =
-         std::max(id.EntryRange().second, fSampleNameToEventEntries[id.AsString()]);
+      auto &prev = fSampleNameToEventEntries[id.AsString()];
+      const ULong64_t end = id.EntryRange().second;
+      if (end > prev) {
+         fTotalSampleEvents.fetch_add(end - prev, std::memory_order_relaxed);
+         prev = end;
+      }
    }
 
    /// Thread-safe callback for RDataFrame.
@@ -112,7 +118,7 @@ public:
       // ***************************************************
       // Warning: Here, everything needs to be thread safe:
       // ***************************************************
-      fProcessedEvents += fIncrement;
+      fProcessedEvents.fetch_add(fIncrement, std::memory_order_relaxed);
 
       // We only print every n seconds.
       if (duration_cast<seconds>(system_clock::now() - fLastPrintTime) < fPrintInterval) {
@@ -147,11 +153,7 @@ public:
 
    std::size_t ComputeNEventsSoFar() const
    {
-      std::unique_lock<std::mutex> lock(fSampleNameToEventEntriesMutex);
-      std::size_t result = 0;
-      for (const auto &item : fSampleNameToEventEntries)
-         result += item.second;
-      return result;
+      return fTotalSampleEvents.load(std::memory_order_relaxed);
    }
 
    unsigned int ComputeCurrentFileIdx() const

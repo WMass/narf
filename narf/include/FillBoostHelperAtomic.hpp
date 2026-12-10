@@ -79,6 +79,28 @@ namespace narf {
    class FillBoostHelperAtomic : public ROOT::Detail::RDF::RActionImpl<FillBoostHelperAtomic<HIST, HISTFILL>> {
       std::shared_ptr<HIST> fObject;
       std::shared_ptr<HISTFILL> fFillObject;
+      std::vector<HISTFILL> fSlotObjects;
+
+      void InitSlots() {
+         if constexpr (!HISTFILL::storage_type::has_threading_support) {
+            if (ROOT::IsImplicitMTEnabled()) {
+               const unsigned int nslots = std::max(1U, ROOT::GetThreadPoolSize());
+               fSlotObjects.reserve(nslots);
+               for (unsigned int i = 0; i < nslots; ++i) {
+                  fSlotObjects.push_back(*fFillObject);
+               }
+            }
+         }
+      }
+
+      HISTFILL &TargetHist(unsigned int slot) noexcept {
+         if constexpr (!HISTFILL::storage_type::has_threading_support) {
+            if (!fSlotObjects.empty()) {
+               return fSlotObjects[slot];
+            }
+         }
+         return *fFillObject;
+      }
 
       // class which wraps a pointer and implements a no-op increment operator
       template <typename T>
@@ -128,21 +150,21 @@ namespace narf {
       }
 
       template <typename A, typename T, T... Idxs, T... WeightIdxs>
-      void FillHist(const A &tup, std::integer_sequence<T, Idxs...>, std::integer_sequence<T, WeightIdxs...>) {
+      void FillHist(unsigned int slot, const A &tup, std::integer_sequence<T, Idxs...>, std::integer_sequence<T, WeightIdxs...>) {
          using namespace boost::histogram;
          // weird type issues if argument to weight is an rval, so store the temporary here
          // FIXME understand and fix this
          auto const wgtval = scalar_tensor_product_helper(std::get<WeightIdxs>(tup)...);
-         (*fFillObject)(std::get<Idxs>(tup)..., weight(wgtval));
+         TargetHist(slot)(std::get<Idxs>(tup)..., weight(wgtval));
       }
 
       template <typename A, typename T, T... Idxs, T... WeightIdxs>
-      void FillHistIt(const A &tup, std::integer_sequence<T, Idxs...>, std::integer_sequence<T, WeightIdxs...>) {
+      void FillHistIt(unsigned int slot, const A &tup, std::integer_sequence<T, Idxs...>, std::integer_sequence<T, WeightIdxs...>) {
          using namespace boost::histogram;
          // weird type issues if argument to weight is an rval, so store the temporary here
          // FIXME understand and fix this
          auto const wgtval = scalar_tensor_product_helper(*std::get<WeightIdxs>(tup)...);
-         (*fFillObject)(*std::get<Idxs>(tup)..., weight(wgtval));
+         TargetHist(slot)(*std::get<Idxs>(tup)..., weight(wgtval));
       }
 
       template <std::size_t ColIdx, typename End_t, typename... Its>
@@ -157,11 +179,11 @@ namespace narf {
          for (auto itst = std::forward_as_tuple(its...); std::get<ColIdx>(itst) != end; nop(++its...)) {
             if constexpr (N > rank) {
                // fill with weight
-               FillHistIt(itst, std::make_index_sequence<rank>{}, make_index_sequence_offset<rank, N>{});
+               FillHistIt(slot, itst, std::make_index_sequence<rank>{}, make_index_sequence_offset<rank, N>{});
             }
             else {
                // fill without weight
-               (*fFillObject)(*its...);
+               TargetHist(slot)(*its...);
             }
          }
       }
@@ -177,17 +199,13 @@ namespace narf {
             fFillObject = fObject;
          }
 
-         if (ROOT::IsImplicitMTEnabled() && !HISTFILL::storage_type::has_threading_support) {
-            throw std::runtime_error("multithreading is enabled but histogram is not thread-safe, not currently supported");
-         }
+         InitSlots();
       }
 
       FillBoostHelperAtomic(HIST &&h, HISTFILL &&hfill) : fObject(std::make_shared<HIST>(std::move(h))),
       fFillObject(std::make_shared<HISTFILL>(std::move(hfill))) {
 
-         if (ROOT::IsImplicitMTEnabled() && !HISTFILL::storage_type::has_threading_support) {
-            throw std::runtime_error("multithreading is enabled but histogram is not thread-safe, not currently supported");
-         }
+         InitSlots();
       }
 
       template <typename M>
@@ -198,9 +216,7 @@ namespace narf {
             fObject->SetDirectory(nullptr);
          }
 
-         if (ROOT::IsImplicitMTEnabled() && !HISTFILL::storage_type::has_threading_support) {
-            throw std::runtime_error("multithreading is enabled but histogram is not thread-safe, not currently supported");
-         }
+         InitSlots();
       }
 
       void Initialize() {}
@@ -219,11 +235,11 @@ namespace narf {
          if constexpr (N > rank) {
             // fill with weight
             const auto xst = std::forward_as_tuple(x...);
-            FillHist(xst, std::make_index_sequence<rank>{}, make_index_sequence_offset<rank, N>{});
+            FillHist(slot, xst, std::make_index_sequence<rank>{}, make_index_sequence_offset<rank, N>{});
          }
          else {
             // fill without weight
-            (*fFillObject)(x...);
+            TargetHist(slot)(x...);
          }
 
       }
@@ -256,6 +272,16 @@ namespace narf {
       }
 
       void Finalize() {
+         if constexpr (!HISTFILL::storage_type::has_threading_support) {
+            if (!fSlotObjects.empty()) {
+               for (const auto &sh : fSlotObjects) {
+                  *fFillObject += sh;
+               }
+               fSlotObjects.clear();
+               fSlotObjects.shrink_to_fit();
+            }
+         }
+
          using acc_t = typename HISTFILL::storage_type::value_type;
 //          using acc_t = std::decay_t<decltype(*fFillObject->begin())>;
 //          static_assert(std::is_same_v<acc_t, typename HISTFILL::storage_type::value_type>);
